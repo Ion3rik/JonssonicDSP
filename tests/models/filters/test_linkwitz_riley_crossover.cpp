@@ -209,3 +209,72 @@ TYPED_TEST(LinkwitzRileyCrossoverTest, EmptyBlockDoesNotChangeState) {
     const auto expected = this->crossover.processSample(0, TypeParam(1));
     EXPECT_EQ(actual, expected);
 }
+
+template <typename T>
+class LinkwitzRiley4CrossoverTest : public ::testing::Test {
+  protected:
+    static constexpr T sampleRate = T(48000);
+    static constexpr T cutoff = T(1200);
+    static constexpr size_t numSamples = 2048;
+    LinkwitzRileyCrossover<T, 4> crossover;
+
+    void SetUp() override {
+        crossover.prepare(2, sampleRate);
+        crossover.setFrequency(Frequency<T>::Hertz(cutoff));
+    }
+
+    std::array<std::complex<double>, 2> response(double frequency) {
+        crossover.reset();
+        std::array<std::complex<double>, 2> result{};
+        for (size_t n = 0; n < numSamples; ++n) {
+            const auto bands = crossover.processSample(0, n == 0 ? T(1) : T(0));
+            const auto phase = std::polar(1.0, -utils::two_pi<double> * frequency * n / double(sampleRate));
+            result[0] += double(bands[0]) * phase;
+            result[1] += double(bands[1]) * phase;
+        }
+        return result;
+    }
+};
+
+TYPED_TEST_SUITE(LinkwitzRiley4CrossoverTest, SampleTypes);
+
+TYPED_TEST(LinkwitzRiley4CrossoverTest, BranchResponsesMatchLR4) {
+    for (double frequency : {0.0, 50.0, 500.0, 1200.0, 3000.0, 12000.0, 24000.0}) {
+        SCOPED_TRACE(frequency);
+        const double ratio = std::tan(utils::pi<double> * frequency / double(this->sampleRate)) /
+                             std::tan(utils::pi<double> * double(this->cutoff) / double(this->sampleRate));
+        const double ratioFourth = std::pow(ratio, 4.0);
+        const double lowMagnitude = 1.0 / (1.0 + ratioFourth);
+        const auto bands = this->response(frequency);
+        EXPECT_NEAR(std::abs(bands[0]), lowMagnitude, 0.0003);
+        EXPECT_NEAR(std::abs(bands[1]), 1.0 - lowMagnitude, 0.0003);
+    }
+}
+
+TYPED_TEST(LinkwitzRiley4CrossoverTest, CutoffIsMinusSixDbAndBranchesAreInPhase) {
+    const auto bands = this->response(double(this->cutoff));
+    EXPECT_NEAR(std::abs(bands[0]), 0.5, 0.0003);
+    EXPECT_NEAR(std::abs(bands[1]), 0.5, 0.0003);
+    EXPECT_NEAR(std::abs(bands[0] - bands[1]), 0.0, 0.0003);
+    EXPECT_NEAR((bands[0] + bands[1]).real(), -1.0, 0.0003);
+    EXPECT_NEAR((bands[0] + bands[1]).imag(), 0.0, 0.0003);
+}
+
+TYPED_TEST(LinkwitzRiley4CrossoverTest, DirectSumHasFlatMagnitude) {
+    for (double frequency : {0.0, 50.0, 200.0, 600.0, 1200.0, 2400.0, 8000.0, 20000.0, 24000.0}) {
+        SCOPED_TRACE(frequency);
+        const auto bands = this->response(frequency);
+        EXPECT_NEAR(std::abs(bands[0] + bands[1]), 1.0, 0.0003);
+    }
+}
+
+TYPED_TEST(LinkwitzRiley4CrossoverTest, ChangingFrequencyMovesTheSplit) {
+    this->crossover.setFrequency(Frequency<TypeParam>::Hertz(TypeParam(400)));
+    const auto lower = this->response(1500.0);
+    this->crossover.setFrequency(Frequency<TypeParam>::Hertz(TypeParam(3000)));
+    const auto higher = this->response(1500.0);
+    EXPECT_GT(std::abs(higher[0]), std::abs(lower[0]));
+    EXPECT_LT(std::abs(higher[1]), std::abs(lower[1]));
+    EXPECT_NEAR(std::abs(lower[0] + lower[1]), 1.0, 0.0003);
+    EXPECT_NEAR(std::abs(higher[0] + higher[1]), 1.0, 0.0003);
+}
