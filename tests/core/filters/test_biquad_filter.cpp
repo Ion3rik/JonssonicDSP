@@ -106,6 +106,30 @@ TYPED_TEST(BiquadFilterTest, SetFrequency) {
     this->coeffcientsChanged(oldCoeffs);
 }
 
+TYPED_TEST(BiquadFilterTest, SmoothsParametersAtControlRate) {
+    this->biquadFilter.prepare(1, this->sampleRate, 1, 12000.0f);
+    this->biquadFilter.setFrequency(1000.0_hz);
+    this->biquadFilter.setParameterSmoothingTime(Time<float>::Milliseconds(10.0f));
+
+    const float initialB0 = this->biquadFilter.getTopology().getCoeffs()[0][0];
+    this->biquadFilter.setFrequency(2000.0_hz);
+    AudioBuffer<float> input(1, 4);
+    AudioBuffer<float> output(1, 4);
+    this->biquadFilter.processBlock(input.readPtrs(), output.writePtrs(), 3);
+
+    const auto& design = this->biquadFilter.getDesign();
+    EXPECT_FLOAT_EQ(1000.0f, design.getFrequency().toHertz(this->sampleRate));
+
+    this->biquadFilter.processBlock(input.readPtrs(), output.writePtrs(), 1);
+    const float smoothedFrequency = design.getFrequency().toHertz(this->sampleRate);
+    EXPECT_GT(smoothedFrequency, 1000.0f);
+    EXPECT_LT(smoothedFrequency, 2000.0f);
+    EXPECT_NE(initialB0, this->biquadFilter.getTopology().getCoeffs()[0][0]);
+
+    this->biquadFilter.setFrequency(3000.0_hz, true);
+    EXPECT_NEAR(3000.0f, design.getFrequency().toHertz(this->sampleRate), 1e-3f);
+}
+
 TYPED_TEST(BiquadFilterTest, SetGain) {
     using Response = typename TypeParam::Response;
     // Prepare the biquadFilter

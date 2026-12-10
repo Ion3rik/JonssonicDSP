@@ -141,3 +141,26 @@ TYPED_TEST(ParallelBiquadFilterTest, EmptyBlockDoesNotChangeState) {
     for (size_t s = 0; s < outputs.size(); ++s)
         EXPECT_EQ(outputs[s], this->reference[s].processSample(0, T(1)));
 }
+
+TYPED_TEST(ParallelBiquadFilterTest, ParameterSmoothingRunsAtControlRateInBlocks) {
+    using T = SampleType<TypeParam>;
+    this->filter.prepare(1, T(48000), 1, T(12000));
+    this->filter.setFrequency(Frequency<T>::Hertz(T(1000)));
+    this->filter.setParameterSmoothingTime(Time<T>::Milliseconds(T(10)));
+
+    const T initialFrequency = this->filter.getDesign().getFrequency().toHertz(T(48000));
+    this->filter.setFrequency(Frequency<T>::Hertz(T(2000)));
+
+    std::array<T, 4> input{};
+    std::array<T, 4> output{};
+    const T* inputs[] = {input.data()};
+    T* branchChannels[] = {output.data()};
+    T* const* outputs[] = {branchChannels};
+    this->filter.processBlock(inputs, outputs, 3);
+    EXPECT_EQ(initialFrequency, this->filter.getDesign().getFrequency().toHertz(T(48000)));
+
+    this->filter.processBlock(inputs, outputs, 1);
+    const T updatedFrequency = this->filter.getDesign().getFrequency().toHertz(T(48000));
+    EXPECT_GT(updatedFrequency, initialFrequency);
+    EXPECT_LT(updatedFrequency, T(2000));
+}

@@ -3,11 +3,13 @@
 // SPDX-License-Identifier: MIT
 
 #pragma once
-#include <type_traits>
+#include "jonssonic/core/common/control_rate_scheduler.h"
 #include "jonssonic/core/filters/detail/bilinear_biquad_design.h"
 #include "jonssonic/core/filters/detail/df1_biquad_topology.h"
 #include "jonssonic/core/filters/detail/df2t_biquad_topology.h"
+#include "jonssonic/core/filters/detail/filter_param_smoother.h"
 #include "jonssonic/core/filters/routing.h"
+#include <type_traits>
 
 namespace jnsc {
 /**
@@ -50,7 +52,14 @@ class BiquadFilter {
     const BiquadFilter& operator=(BiquadFilter&&) = delete;
 
     /// Reset the filter state
-    void reset() { topology.reset(); }
+    void reset() {
+        topology.reset();
+        paramSmoother.reset();
+        controlRateScheduler.reset();
+    }
+
+    /// Set the smoothing time for frequency, gain, and Q parameters.
+    void setParameterSmoothingTime(Time<T> time) { paramSmoother.setSmoothingTime(time); }
 
     /**
      * Prepare the filter engine for processing.
@@ -59,9 +68,30 @@ class BiquadFilter {
      * @param newNumSections Number of second-order sections (default is 1)
      * @note Prepares both the topology and design components of the engine.
      */
-    void prepare(size_t newNumChannels, T newSampleRate, size_t newNumSections = 1) {
+    void prepare(size_t newNumChannels, T newSampleRate, size_t newNumSections = 1, T newControlRate = T(1000)) {
+
+        // Prepare the topology and design components
         topology.prepare(newNumChannels, newNumSections);
         design.prepare(newNumChannels, newSampleRate, newNumSections);
+
+        // Store the number of channels, sections, and sample rate for later use
+        const size_t numChannels = topology.getNumChannels();
+        const size_t numSections = topology.getNumSections();
+        const T sampleRate = design.getSampleRate();
+
+        // Prepare parameter smoothing and its control-rate scheduler.
+        paramSmoother.prepare(numChannels, numSections, sampleRate, newControlRate);
+        controlRateScheduler.prepare(sampleRate, newControlRate);
+
+        // Initialize all filter parameters to their current design values and apply them to the topology.
+        for (size_t ch = 0; ch < numChannels; ++ch) {
+            for (size_t section = 0; section < numSections; ++section) {
+                paramSmoother.setTargetFreq(ch, section, design.getFrequency(ch, section), true);
+                paramSmoother.setTargetGain(ch, section, design.getGain(ch, section), true);
+                paramSmoother.setTargetQ(ch, section, design.getQ(ch, section), true);
+                applyFilter(ch, section);
+            }
+        }
     }
 
     /**
@@ -69,7 +99,7 @@ class BiquadFilter {
      * @param ch Channel index.
      * @param input Input sample.
      * @return Cascaded output sample.
-     * @note Available for series routing only. Must call @ref prepare first.
+     * @note Must call @ref prepare first. Parameter smoothing is advanced by @ref processBlock.
      */
     template <Routing R = RoutingType, std::enable_if_t<R == RoutingType && R == Routing::Series, int> = 0>
     T processSample(size_t ch, T input) {
@@ -84,8 +114,7 @@ class BiquadFilter {
      * @param ch Channel index.
      * @param input Input sample shared by all sections.
      * @param outputs Caller-provided array of getNumSections() output samples.
-     * @note Available for parallel routing only. Must call @ref prepare first.
-     * No gains, polarity changes, or summing are applied between outputs.
+     * @note Must call @ref prepare first. Parameter smoothing is advanced by @ref processBlock.
      */
     template <Routing R = RoutingType, std::enable_if_t<R == RoutingType && R == Routing::Parallel, int> = 0>
     void processSample(size_t ch, T input, T* outputs) {
@@ -98,14 +127,18 @@ class BiquadFilter {
      * @param input Input pointers [channel][sample].
      * @param output Output pointers [channel][sample].
      * @param numSamples Number of samples per channel.
-     * @note Available for series routing only. Must call @ref prepare first.
-     * Input may alias output for the same channel.
+     * @note Must call @ref prepare first. Filter updated at control rate.
      */
     template <Routing R = RoutingType, std::enable_if_t<R == RoutingType && R == Routing::Series, int> = 0>
     void processBlock(const T* const* input, T* const* output, size_t numSamples) {
-        for (size_t ch = 0; ch < topology.getNumChannels(); ++ch)
-            for (size_t n = 0; n < numSamples; ++n)
-                output[ch][n] = processSample(ch, input[ch][n]);
+        controlRateScheduler.process(
+            numSamples,
+            [this]() { updateAllFilters(); },
+            [this, input, output](size_t offset, size_t count) {
+                for (size_t ch = 0; ch < topology.getNumChannels(); ++ch)
+                    for (size_t n = offset; n < offset + count; ++n)
+                        output[ch][n] = processSample(ch, input[ch][n]);
+            });
     }
 
     /**
@@ -119,13 +152,18 @@ class BiquadFilter {
      */
     template <Routing R = RoutingType, std::enable_if_t<R == RoutingType && R == Routing::Parallel, int> = 0>
     void processBlock(const T* const* input, T* const* const* outputs, size_t numSamples) {
-        for (size_t ch = 0; ch < topology.getNumChannels(); ++ch) {
-            for (size_t n = 0; n < numSamples; ++n) {
-                const T sample = input[ch][n];
-                for (size_t s = 0; s < topology.getNumSections(); ++s)
-                    outputs[s][ch][n] = topology.processSample(ch, s, sample);
-            }
-        }
+        controlRateScheduler.process(
+            numSamples,
+            [this]() { updateAllFilters(); },
+            [this, input, outputs](size_t offset, size_t count) {
+                for (size_t ch = 0; ch < topology.getNumChannels(); ++ch) {
+                    for (size_t n = offset; n < offset + count; ++n) {
+                        const T sample = input[ch][n];
+                        for (size_t section = 0; section < topology.getNumSections(); ++section)
+                            outputs[section][ch][n] = topology.processSample(ch, section, sample);
+                    }
+                }
+            });
     }
 
     /**
@@ -134,10 +172,8 @@ class BiquadFilter {
      */
     void setResponse(Response newResponse) {
         for (size_t ch = 0; ch < topology.getNumChannels(); ++ch) {
-            for (size_t section = 0; section < topology.getNumSections(); ++section) {
-                design.setResponse(ch, section, newResponse);
-                applyDesignToTopology(ch, section);
-            }
+            for (size_t section = 0; section < topology.getNumSections(); ++section)
+                setResponse(ch, section, newResponse);
         }
     }
 
@@ -145,12 +181,10 @@ class BiquadFilter {
      * @brief Set the filter frequency for all channels and sections.
      * @param newFreq Frequency struct.
      */
-    void setFrequency(Frequency<T> newFreq) {
+    void setFrequency(Frequency<T> newFreq, bool skipSmoothing = false) {
         for (size_t ch = 0; ch < topology.getNumChannels(); ++ch) {
-            for (size_t section = 0; section < topology.getNumSections(); ++section) {
-                design.setFrequency(ch, section, newFreq);
-                applyDesignToTopology(ch, section);
-            }
+            for (size_t section = 0; section < topology.getNumSections(); ++section)
+                setFrequency(ch, section, newFreq, skipSmoothing);
         }
     }
 
@@ -158,12 +192,10 @@ class BiquadFilter {
      * @brief Set the quality factor (Q) for all channels and sections.
      * @param newQ Quality factor.
      */
-    void setQ(T newQ) {
+    void setQ(T newQ, bool skipSmoothing = false) {
         for (size_t ch = 0; ch < topology.getNumChannels(); ++ch) {
-            for (size_t section = 0; section < topology.getNumSections(); ++section) {
-                design.setQ(ch, section, newQ);
-                applyDesignToTopology(ch, section);
-            }
+            for (size_t section = 0; section < topology.getNumSections(); ++section)
+                setQ(ch, section, newQ, skipSmoothing);
         }
     }
 
@@ -171,12 +203,10 @@ class BiquadFilter {
      * @brief Set the gain for all channels and sections.
      * @param newGain Gain struct.
      */
-    void setGain(Gain<T> newGain) {
+    void setGain(Gain<T> newGain, bool skipSmoothing = false) {
         for (size_t ch = 0; ch < topology.getNumChannels(); ++ch) {
-            for (size_t section = 0; section < topology.getNumSections(); ++section) {
-                design.setGain(ch, section, newGain);
-                applyDesignToTopology(ch, section);
-            }
+            for (size_t section = 0; section < topology.getNumSections(); ++section)
+                setGain(ch, section, newGain, skipSmoothing);
         }
     }
 
@@ -208,30 +238,23 @@ class BiquadFilter {
 
         void setResponse(Response newResponse) {
             for (size_t s = 0; s < bqf.topology.getNumSections(); ++s) {
-                bqf.design.setResponse(ch, s, newResponse);
-                bqf.applyDesignToTopology(ch, s);
+                bqf.setResponse(ch, s, newResponse);
             }
         }
 
-        void setFrequency(Frequency<T> newFreq) {
-            for (size_t s = 0; s < bqf.topology.getNumSections(); ++s) {
-                bqf.design.setFrequency(ch, s, newFreq);
-                bqf.applyDesignToTopology(ch, s);
-            }
+        void setFrequency(Frequency<T> newFreq, bool skipSmoothing = false) {
+            for (size_t s = 0; s < bqf.topology.getNumSections(); ++s)
+                bqf.setFrequency(ch, s, newFreq, skipSmoothing);
         }
 
-        void setQ(T newQ) {
-            for (size_t s = 0; s < bqf.topology.getNumSections(); ++s) {
-                bqf.design.setQ(ch, s, newQ);
-                bqf.applyDesignToTopology(ch, s);
-            }
+        void setQ(T newQ, bool skipSmoothing = false) {
+            for (size_t s = 0; s < bqf.topology.getNumSections(); ++s)
+                bqf.setQ(ch, s, newQ, skipSmoothing);
         }
 
-        void setGain(Gain<T> newGain) {
-            for (size_t s = 0; s < bqf.topology.getNumSections(); ++s) {
-                bqf.design.setGain(ch, s, newGain);
-                bqf.applyDesignToTopology(ch, s);
-            }
+        void setGain(Gain<T> newGain, bool skipSmoothing = false) {
+            for (size_t s = 0; s < bqf.topology.getNumSections(); ++s)
+                bqf.setGain(ch, s, newGain, skipSmoothing);
         }
 
       private:
@@ -245,34 +268,26 @@ class BiquadFilter {
         SectionProxy(BiquadFilter& bqf, size_t section) : bqf(bqf), section(section) {}
 
         void setResponse(Response newResponse) {
-            for (size_t ch = 0; ch < bqf.topology.getNumChannels(); ++ch) {
-                bqf.design.setResponse(ch, section, newResponse);
-                bqf.applyDesignToTopology(ch, section);
-            }
+            for (size_t ch = 0; ch < bqf.topology.getNumChannels(); ++ch)
+                bqf.setResponse(ch, section, newResponse);
         }
 
-        void setFrequency(Frequency<T> newFreq) {
-            for (size_t ch = 0; ch < bqf.topology.getNumChannels(); ++ch) {
-                bqf.design.setFrequency(ch, section, newFreq);
-                bqf.applyDesignToTopology(ch, section);
-            }
+        void setFrequency(Frequency<T> newFreq, bool skipSmoothing = false) {
+            for (size_t ch = 0; ch < bqf.topology.getNumChannels(); ++ch)
+                bqf.setFrequency(ch, section, newFreq, skipSmoothing);
         }
 
         // Access specific channel of this section
         ChannelSectionProxy channel(size_t channelIdx) { return ChannelSectionProxy(bqf, channelIdx, section); }
 
-        void setQ(T newQ) {
-            for (size_t ch = 0; ch < bqf.topology.getNumChannels(); ++ch) {
-                bqf.design.setQ(ch, section, newQ);
-                bqf.applyDesignToTopology(ch, section);
-            }
+        void setQ(T newQ, bool skipSmoothing = false) {
+            for (size_t ch = 0; ch < bqf.topology.getNumChannels(); ++ch)
+                bqf.setQ(ch, section, newQ, skipSmoothing);
         }
 
-        void setGain(Gain<T> newGain) {
-            for (size_t ch = 0; ch < bqf.topology.getNumChannels(); ++ch) {
-                bqf.design.setGain(ch, section, newGain);
-                bqf.applyDesignToTopology(ch, section);
-            }
+        void setGain(Gain<T> newGain, bool skipSmoothing = false) {
+            for (size_t ch = 0; ch < bqf.topology.getNumChannels(); ++ch)
+                bqf.setGain(ch, section, newGain, skipSmoothing);
         }
 
       private:
@@ -288,25 +303,15 @@ class BiquadFilter {
             assert(section < bqf.topology.getNumSections() && "Section index out of bounds");
         }
 
-        void setResponse(Response newResponse) {
-            bqf.design.setResponse(ch, section, newResponse);
-            bqf.applyDesignToTopology(ch, section);
+        void setResponse(Response newResponse) { bqf.setResponse(ch, section, newResponse); }
+
+        void setFrequency(Frequency<T> newFreq, bool skipSmoothing = false) {
+            bqf.setFrequency(ch, section, newFreq, skipSmoothing);
         }
 
-        void setFrequency(Frequency<T> newFreq) {
-            bqf.design.setFrequency(ch, section, newFreq);
-            bqf.applyDesignToTopology(ch, section);
-        }
+        void setQ(T newQ, bool skipSmoothing = false) { bqf.setQ(ch, section, newQ, skipSmoothing); }
 
-        void setQ(T newQ) {
-            bqf.design.setQ(ch, section, newQ);
-            bqf.applyDesignToTopology(ch, section);
-        }
-
-        void setGain(Gain<T> newGain) {
-            bqf.design.setGain(ch, section, newGain);
-            bqf.applyDesignToTopology(ch, section);
-        }
+        void setGain(Gain<T> newGain, bool skipSmoothing = false) { bqf.setGain(ch, section, newGain, skipSmoothing); }
 
       private:
         BiquadFilter& bqf;
@@ -333,8 +338,55 @@ class BiquadFilter {
     Topology topology;
     Design design;
 
-    // Function to apply design coefficients to the topology for a specific channel and section
-    void applyDesignToTopology(size_t ch, size_t section) {
+    // Filter parameter smoother
+    detail::FilterParamSmoother<T> paramSmoother;
+
+    // Control rate scheduler for updating filter parameters at the control rate
+    ControlRateScheduler controlRateScheduler;
+
+    void setResponse(size_t ch, size_t section, Response newResponse) {
+        design.setResponse(ch, section, newResponse);
+        applyFilter(ch, section);
+    }
+
+    void setFrequency(size_t ch, size_t section, Frequency<T> newFreq, bool skipSmoothing) {
+        if (paramSmoother.setTargetFreq(ch, section, newFreq, skipSmoothing))
+            applyFilter(ch, section);
+    }
+
+    void setGain(size_t ch, size_t section, Gain<T> newGain, bool skipSmoothing) {
+        if (paramSmoother.setTargetGain(ch, section, newGain, skipSmoothing))
+            applyFilter(ch, section);
+    }
+
+    void setQ(size_t ch, size_t section, T newQ, bool skipSmoothing) {
+        if (paramSmoother.setTargetQ(ch, section, newQ, skipSmoothing))
+            applyFilter(ch, section);
+    }
+
+    void updateAllFilters() {
+        for (size_t ch = 0; ch < topology.getNumChannels(); ++ch)
+            for (size_t section = 0; section < topology.getNumSections(); ++section)
+                updateFilter(ch, section);
+    }
+
+    // Advance parameter smoothing and apply the resulting coefficients.
+    void updateFilter(size_t ch, size_t section) {
+        design.setFrequency(ch, section, paramSmoother.getNextFreq(ch, section));
+        design.setGain(ch, section, paramSmoother.getNextGain(ch, section));
+        design.setQ(ch, section, paramSmoother.getNextQ(ch, section));
+        applyCoefficients(ch, section);
+    }
+
+    // Apply current parameter values without advancing smoothing.
+    void applyFilter(size_t ch, size_t section) {
+        design.setFrequency(ch, section, paramSmoother.getCurrentFreq(ch, section));
+        design.setGain(ch, section, paramSmoother.getCurrentGain(ch, section));
+        design.setQ(ch, section, paramSmoother.getCurrentQ(ch, section));
+        applyCoefficients(ch, section);
+    }
+
+    void applyCoefficients(size_t ch, size_t section) {
         T b0, b1, b2, a1, a2;
         design.computeCoeffs(ch, section, b0, b1, b2, a1, a2);
         topology.setCoeffs(ch, section, b0, b1, b2, a1, a2);
